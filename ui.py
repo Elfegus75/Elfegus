@@ -1288,7 +1288,52 @@ class AplicacionBESSCFE:
 # ===========================================================================
 
 def main():
+    # Diagnose Tkinter availability before creating root window
+    try:
+        import tkinter as _tk_test
+        _tk_test.Tk().destroy()
+    except Exception as e:
+        msg = (
+            f"No se pudo iniciar la interfaz gráfica (Tkinter).\n\n"
+            f"Error: {e}\n\n"
+            "Soluciones en Windows:\n"
+            "  1. Reinstalar Python desde python.org marcando la opción\n"
+            "     'tcl/tk and IDLE' durante la instalación.\n"
+            "  2. O instalar con: py -m pip install tk\n\n"
+            "Alternativa — usar la línea de comandos:\n"
+            "  python main.py ejemplo --dias 30 --empresa MiEmpresa\n"
+            "  python main.py simular --perfil datos.csv --empresa Col1\n"
+            "  python main.py facturar --perfil datos.csv --empresa Col1"
+        )
+        print(msg)
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, msg, "BESS-CFE Simulator - Error de inicio", 0x10)
+        except Exception:
+            pass
+        sys.exit(1)
+
+    # Check for missing Python dependencies
+    if _missing_deps:
+        print(f"[AVISO] Dependencias faltantes: {', '.join(_missing_deps)}")
+        print(f"Instalar con: pip install {' '.join(_missing_deps)}")
+
     root = tk.Tk()
+
+    # Windows DPI awareness for crisp rendering
+    try:
+        from ctypes import windll
+        windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+    # Apply a clean theme
+    style = ttk.Style(root)
+    for theme in ("vista", "winnative", "clam", "alt", "default"):
+        if theme in style.theme_names():
+            style.theme_use(theme)
+            break
+
     app = AplicacionBESSCFE(root)
     root.mainloop()
 
