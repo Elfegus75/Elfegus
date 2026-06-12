@@ -1604,7 +1604,8 @@
             <div class="small muted" style="margin-top:4px;">Entrena con datos hasta T, pronostica T+1…T+H, compara con real. Requiere datos y pronóstico ejecutado.</div>
           </div>
           <div class="inline">
-            <button class="secondary" id="backtestRunBtn">▶ Ejecutar backtest</button>
+            <button class="secondary" id="backtestRunBtn">▶ Backtest mensual</button>
+            <button class="btn" id="backtestRunProBtn" title="Walk-forward horario con benchmark naïve y skill score" style="background:linear-gradient(135deg,#6366f1,#4f46e5);color:#fff;">📊 Backtesting PRO</button>
             <button class="secondary" id="exportBacktestBtn">Exportar CSV</button>
           </div>
         </div>
@@ -5374,40 +5375,35 @@ class HourlyProfileForecaster {
     // CLASS: ReconciliationChecker — verificación energética
     // ═══════════════════════════════════════════════════════════════════
     class ReconciliationChecker {
-      verify(forecastRows) {
+      // forecastRows: array de {Fecha, Hora, <valueCol>}
+      // monthlyTargets: Map<ym, total_mensual_pronosticado>
+      // valueCol: nombre de la columna de valor (default 'Valor')
+      verify(forecastRows, monthlyTargets, valueCol = 'Valor') {
         if (!forecastRows || !forecastRows.length) return { ok: false, maxErrorPct: null, byPeriod: [] };
-        const byYM = new Map();
-        forecastRows.forEach(r => {
-          const ym = (r.fecha || r.Fecha || '').substring(0,7);
-          if (!ym) return;
-          if (!byYM.has(ym)) byYM.set(ym, { sumHorario: 0, sumDiario: 0, count: 0 });
-          const bucket = byYM.get(ym);
-          const val = parseFloat(r.valor ?? r.Valor ?? r.fc ?? 0);
-          bucket.sumHorario += val;
-          bucket.count++;
-        });
 
-        // Group by day then sum for daily total
-        const byDay = new Map();
+        // Suma horaria por mes
+        const sumByYM = new Map();
         forecastRows.forEach(r => {
-          const fecha = (r.fecha || r.Fecha || '');
-          if (!fecha) return;
-          if (!byDay.has(fecha)) byDay.set(fecha, 0);
-          const val = parseFloat(r.valor ?? r.Valor ?? r.fc ?? 0);
-          byDay.set(fecha, byDay.get(fecha) + val);
-        });
-        byDay.forEach((total, fecha) => {
-          const ym = fecha.substring(0,7);
-          if (byYM.has(ym)) byYM.get(ym).sumDiario += total;
+          const ym = (r.Fecha || r.fecha || '').substring(0,7);
+          if (!ym) return;
+          const val = parseFloat(r[valueCol] ?? r.valor ?? r.Valor ?? 0);
+          sumByYM.set(ym, (sumByYM.get(ym) || 0) + val);
         });
 
         const byPeriod = [];
         let maxErrorPct = 0;
-        byYM.forEach((v, ym) => {
-          const errorPct = v.sumDiario > 0 ? Math.abs(v.sumHorario - v.sumDiario) / v.sumDiario * 100 : 0;
+        sumByYM.forEach((sumH, ym) => {
+          const target = monthlyTargets?.get(ym);
+          if (target == null || target <= 0) return;
+          const errorPct = Math.abs(sumH - target) / target * 100;
           maxErrorPct = Math.max(maxErrorPct, errorPct);
-          byPeriod.push({ ym, sumHorario: v.sumHorario, sumDiario: v.sumDiario,
-            errorPct: errorPct.toFixed(4), ok: errorPct < 0.01 });
+          byPeriod.push({
+            ym,
+            sumHorario: sumH,
+            targetMensual: target,
+            errorPct: errorPct.toFixed(4),
+            ok: errorPct < 0.01
+          });
         });
         byPeriod.sort((a,b) => a.ym.localeCompare(b.ym));
 
@@ -6445,6 +6441,21 @@ updateLoadedFilesStatus() {
           }
           this.model.buildProfiles(this.getConfig());
           this.refreshAll();
+          // v28-PRO: auto-auditoría al cargar datos
+          try {
+            // Normalizar nombres de campo (la clase HourlyProfileForecaster usa Fecha/Hora/Valor en mayúscula)
+            const hourlyForAudit = (this.model.hourly || []).map(r => ({
+              fecha: r.Fecha || r.fecha,
+              hora:  r.Hora  ?? r.hora,
+              valor: r.Valor ?? r.valor,
+              ts:    r.ts    ?? new Date((r.Fecha||r.fecha)+'T00:00:00').getTime()
+            }));
+            this._auditReport = this.auditor.audit(hourlyForAudit, this._importConfig || {});
+            this._updateSysStatus();
+            const sem = this._auditReport.semaforo;
+            const inc = this._auditReport.incidents.length;
+            log(`🔍 Auditoría automática: semáforo ${sem} · ${inc} incidencia${inc !== 1 ? 's' : ''} detectada${inc !== 1 ? 's' : ''}. Ve a la pestaña "Calidad de Datos" para detalles.`);
+          } catch(e) { /* no bloquear el flujo principal */ }
           const coberturaTxt = Number.isFinite(diag.cobertura_ultimo_mes) ? `${(diag.cobertura_ultimo_mes * 100).toFixed(1)}%` : 'n/d';
           // Auto-fill training window with full observed range if empty
           const tfEl = document.getElementById('profileTrainFrom');
@@ -8800,11 +8811,17 @@ updateLoadedFilesStatus() {
 
       // ── v28-PRO: Auditoría de calidad de datos ────────────────────────────
       auditData() {
-        if (!this.model.hourlyRows || !this.model.hourlyRows.length) {
+        if (!this.model.hourly || !this.model.hourly.length) {
           return alert('Carga los datos horarios primero.');
         }
         log('🔍 Ejecutando auditoría de calidad (14 controles)...');
-        this._auditReport = this.auditor.audit(this.model.hourlyRows, this._importConfig || {});
+        const hourlyForAudit = this.model.hourly.map(r => ({
+          fecha: r.Fecha || r.fecha,
+          hora:  r.Hora  ?? r.hora,
+          valor: r.Valor ?? r.valor,
+          ts:    r.ts    ?? new Date((r.Fecha||r.fecha)+'T00:00:00').getTime()
+        }));
+        this._auditReport = this.auditor.audit(hourlyForAudit, this._importConfig || {});
         this.renderAuditTab();
         // Update system status bar
         this._updateSysStatus();
@@ -8916,7 +8933,16 @@ updateLoadedFilesStatus() {
           return alert('Ejecuta el pronóstico primero.');
         }
         log('✓ Verificando reconciliación energética...');
-        const result = this.reconChecker.verify(this.model.forecastRows);
+        // Construir mapa de totales mensuales pronosticados desde combinedRows o forecastRows
+        const monthlyTargets = new Map();
+        const vcol = this.model.valueColName || 'Valor';
+        // Agrupar sólo filas pronosticadas por mes
+        (this.model.forecastRows || []).filter(r => r.Pronosticado === 1).forEach(r => {
+          const ym = (r.Fecha || '').substring(0,7);
+          if (!ym) return;
+          monthlyTargets.set(ym, (monthlyTargets.get(ym) || 0) + parseFloat(r[vcol] || 0));
+        });
+        const result = this.reconChecker.verify(this.model.forecastRows, monthlyTargets, vcol);
         this._renderReconTab(result);
         log(`✅ Reconciliación: ${result.ok ? 'OK (error < 0.01%)' : '⚠ Error max=' + result.maxErrorPct + '%'}`);
       },
@@ -8933,12 +8959,15 @@ updateLoadedFilesStatus() {
         }
         const table = document.getElementById('reconTable');
         if (table) {
-          table.innerHTML = `<thead><tr><th>Período</th><th>Suma Horaria (kWh)</th><th>Suma Diaria (kWh)</th><th>Error %</th><th>Estado</th></tr></thead>
+          const hasTarget = (result.byPeriod || []).some(p => p.targetMensual != null);
+          table.innerHTML = `<thead><tr><th>Período</th><th>Suma Horaria (kWh)</th>
+            ${hasTarget ? '<th>Total Mensual Objetivo (kWh)</th>' : ''}
+            <th>Error %</th><th>Estado</th></tr></thead>
             <tbody>${(result.byPeriod || []).map(p => `<tr>
               <td>${p.ym}</td>
               <td style="text-align:right">${p.sumHorario.toFixed(2)}</td>
-              <td style="text-align:right">${p.sumDiario.toFixed(2)}</td>
-              <td style="text-align:right">${p.errorPct}%</td>
+              ${hasTarget ? `<td style="text-align:right">${(p.targetMensual||0).toFixed(2)}</td>` : ''}
+              <td style="text-align:right;color:${parseFloat(p.errorPct)>0.01?'#f87171':'#34d399'}">${p.errorPct}%</td>
               <td><span class="recon-badge ${p.ok ? 'ok' : 'err'}">${p.ok ? '✓ OK' : '✗ ERROR'}</span></td>
             </tr>`).join('')}</tbody>`;
         }
@@ -9469,6 +9498,7 @@ updateLoadedFilesStatus() {
         });
         document.getElementById('btnExportAuditCsv')?.addEventListener('click', () => this.exportAuditCsv());
         document.getElementById('backtestProBtn')?.addEventListener('click', () => this.runBacktestProApp());
+        document.getElementById('backtestRunProBtn')?.addEventListener('click', () => this.runBacktestProApp());
         document.getElementById('btnRunRecon')?.addEventListener('click', () => this.verifyReconciliation());
         document.getElementById('incidenceFilterSev')?.addEventListener('change', () => {
           if (this._auditReport) this._renderIncidenceTable(this._auditReport.incidents);
