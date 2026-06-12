@@ -1316,6 +1316,7 @@
           <button class="secondary" id="reanalyzeBtn">Reanalizar sin recargar</button>
           <button class="secondary" id="forecastBtn">Ejecutar pronóstico</button>
           <button class="secondary" id="backtestBtn">Backtesting</button>
+          <button class="secondary" id="backtestProBtn" title="Walk-forward horario con benchmark naïve y skill score">📊 Backtesting PRO</button>
           <button class="secondary" id="exportForecastBtn">Exportar pronóstico CSV</button>
           <button class="secondary" id="exportCombinedBtn">Exportar serie completa CSV</button>
           <button class="secondary" id="exportSummaryBtn">Exportar resumen CSV</button>
@@ -4378,6 +4379,135 @@ class HourlyProfileForecaster {
           })
           .sort((a,b) => a.h - b.h);
       }
+
+      // ── v28-PRO: Backtesting completo — horario + diario + demanda + naïve ──
+      runBacktestPro(config, minTrainMonths = 6) {
+        if (this.monthly.length < minTrainMonths + 1) return null;
+        const allYms = this.monthly.map(r => r.ym).sort();
+
+        // Resultados por horizonte
+        const byHorizon = {};   // h → { mape[], mae[], rmse2[], bias[], naiveMape[], n }
+        // Resultados horarios agregados (h=0-23) para curva de error diurna
+        const byHour   = {};   // hh → { mape[], mae[], n }
+        // Por tipo de día
+        const byDayType= {};   // 'L'|'S'|'D'|'F' → { mape[], n }
+
+        for (let i = minTrainMonths - 1; i < allYms.length - 1; i++) {
+          const trainEnd = allYms[i];
+          const [ty, tm] = trainEnd.split('-').map(Number);
+
+          const subHourly  = this.hourly.filter(r => r.ym <= trainEnd);
+          const subMonthly = this.monthly.filter(r => r.ym <= trainEnd);
+          const subDaily   = this.daily.filter(r => r.ym <= trainEnd);
+          if (!subHourly.length || !subMonthly.length) continue;
+
+          const tmp = new HourlyProfileForecaster();
+          tmp.hourly   = subHourly;
+          tmp.monthly  = subMonthly;
+          tmp.daily    = subDaily;
+          tmp.manualActions  = this.manualActions;
+          tmp.factorOverrides = this.factorOverrides;
+          tmp.selectedMonthTemplates  = this.selectedMonthTemplates;
+          tmp.selectedBasePatternMode = this.selectedBasePatternMode;
+          tmp.selectedBasePattern     = this.selectedBasePattern;
+          try { tmp.buildProfiles(config); } catch(e) { continue; }
+
+          const totalMapBt = new Map(subMonthly.map(r => [r.ym, r.total_mensual]));
+
+          for (let h = 1; h <= Math.min(config.horizonMonths, allYms.length - 1 - i); h++) {
+            const fPeriod = addMonths(ty, tm, h);
+            const fYm     = monthKey(fPeriod.year, fPeriod.month);
+            const realMonth = this.monthly.find(r => r.ym === fYm);
+            if (!realMonth) continue;
+
+            let fcTotal;
+            try {
+              fcTotal = tmp._forecastMonthTotal(
+                fPeriod, { ...config, startYear: ty, startMonth: tm }, totalMapBt);
+              if ((config.refMode || 'encadenado') === 'encadenado') totalMapBt.set(fYm, fcTotal);
+            } catch(e) { continue; }
+            if (!Number.isFinite(fcTotal) || realMonth.total_mensual <= 0) continue;
+
+            // Benchmark naïve: mismo mes del año anterior
+            const prevYm = monthKey(fPeriod.year - 1, fPeriod.month);
+            const naiveMonth = this.monthly.find(r => r.ym === prevYm);
+            const naiveMape  = naiveMonth
+              ? Math.abs(realMonth.total_mensual - naiveMonth.total_mensual) / realMonth.total_mensual
+              : null;
+
+            const err = (realMonth.total_mensual - fcTotal);
+            const mape = Math.abs(err) / realMonth.total_mensual;
+
+            if (!byHorizon[h]) byHorizon[h] = { mape:[], mae:[], rmse2:[], bias:[], naiveMape:[], n:0 };
+            const bh = byHorizon[h];
+            bh.mape.push(mape); bh.mae.push(Math.abs(err)); bh.rmse2.push(err*err);
+            bh.bias.push(err); if (naiveMape !== null) bh.naiveMape.push(naiveMape);
+            bh.n++;
+
+            // Distribución horaria del error: obtener perfil pronosticado horario
+            try {
+              const fcRows = tmp.forecast({ ...config, startYear: fPeriod.year, startMonth: fPeriod.month,
+                horizonMonths: 1 });
+              const realRows = this.hourly.filter(r => r.ym === fYm);
+              const realByTs = new Map(realRows.map(r => [`${r.fecha}|${r.hora}`, r.valor]));
+
+              fcRows.forEach(fr => {
+                const key = `${fr.fecha}|${fr.hora}`;
+                const rv  = realByTs.get(key);
+                if (rv === undefined || !Number.isFinite(rv) || rv <= 0) return;
+                const hh  = fr.hora;
+                const hm  = Math.abs(rv - fr.fc) / rv;
+                if (!byHour[hh]) byHour[hh] = { mape:[], mae:[], n:0 };
+                byHour[hh].mape.push(hm);
+                byHour[hh].mae.push(Math.abs(rv - fr.fc));
+                byHour[hh].n++;
+
+                // Por tipo de día
+                const dt = fr.dayType || fr.tipoDia || '';
+                const key2 = dt.startsWith('L') ? 'L' : dt.startsWith('S') ? 'S' : dt.startsWith('D') ? 'D' : 'F';
+                if (!byDayType[key2]) byDayType[key2] = { mape:[], n:0 };
+                byDayType[key2].mape.push(hm);
+                byDayType[key2].n++;
+              });
+            } catch(e) { /* best-effort */ }
+          }
+        }
+
+        if (!Object.keys(byHorizon).length) return null;
+
+        const mean  = arr => arr.length ? arr.reduce((a,b)=>a+b,0)/arr.length : NaN;
+        const pct   = (arr, p) => { if (!arr.length) return NaN; const s=[...arr].sort((a,b)=>a-b); return s[Math.min(Math.floor(p*s.length),s.length-1)]; };
+
+        // Resumen por horizonte
+        const horizonSummary = Object.entries(byHorizon).map(([h, d]) => {
+          const skill = d.naiveMape.length
+            ? 1 - mean(d.mape) / (mean(d.naiveMape) || 1)
+            : null;
+          return {
+            h: Number(h), n: d.n,
+            mape_mean: mean(d.mape), mape_p50: pct(d.mape,0.5), mape_p90: pct(d.mape,0.9),
+            bias_mean: mean(d.bias),
+            mae_mean:  mean(d.mae),
+            rmse:      Math.sqrt(mean(d.rmse2)),
+            naive_mape: d.naiveMape.length ? mean(d.naiveMape) : null,
+            skill_score: skill,   // >0 = mejor que naïve
+          };
+        }).sort((a,b) => a.h - b.h);
+
+        // Perfil horario de error (24 puntos)
+        const hourProfile = Array.from({length:24}, (_,hh) => {
+          const d = byHour[hh] || { mape:[], mae:[], n:0 };
+          return { hora: hh, mape_mean: mean(d.mape), mae_mean: mean(d.mae), n: d.n };
+        });
+
+        // Por tipo de día
+        const dayTypeProfile = Object.entries(byDayType).map(([dt, d]) => ({
+          dayType: { L:'Laboral', S:'Sábado', D:'Domingo', F:'Festivo' }[dt] || dt,
+          mape_mean: mean(d.mape), n: d.n
+        }));
+
+        return { horizonSummary, hourProfile, dayTypeProfile };
+      }
     }
     // ══════════════════════════════════════════════════════════════
     function drawSerieChart(canvas, points, labelFn) {
@@ -6483,7 +6613,7 @@ updateLoadedFilesStatus() {
         downloadText(nombre, json);
         log(`✓ Configuración v27 exportada: ${nombre} (${(json.length / 1024).toFixed(1)} KB)`);
         // v27: también guardar en localStorage automáticamente
-        try { localStorage.setItem('app_clonar_config_v27', json); } catch {}
+        try { localStorage.setItem('app_clonar_config_v28', json); } catch {}
       },
       // ── INFORME PDF — Perfil Original · Año Patrón · Pronóstico ──────────
       exportPdf() {
@@ -8664,7 +8794,7 @@ updateLoadedFilesStatus() {
             factores_override: this.model.factorOverrides || {},
             anomalias_manuales: Object.fromEntries(this.model.manualActions || new Map())
           };
-          localStorage.setItem('app_clonar_config_v27', JSON.stringify(snap));
+          localStorage.setItem('app_clonar_config_v28', JSON.stringify(snap));
         } catch {}
       },
 
@@ -8814,10 +8944,174 @@ updateLoadedFilesStatus() {
         }
       },
 
+      // ── v28-PRO: Backtesting completo walk-forward horario ───────────────
+      runBacktestProApp() {
+        if (!this.model.hourly.length) { log('⚠ Carga y analiza datos antes del backtesting completo.'); return; }
+        log('⏳ Ejecutando backtesting PRO (walk-forward horario)… puede tardar unos segundos.');
+        const config = this.getConfig();
+        setTimeout(() => {
+          try {
+            const result = this.model.runBacktestPro(config);
+            if (!result) { log('⚠ No hay suficientes datos para el backtesting (mínimo 7 meses).'); return; }
+            this._lastBacktestProResult = result;
+            this._renderBacktestProUI(result);
+            log(`✅ Backtesting PRO completado: ${result.horizonSummary.length} horizontes evaluados.`);
+          } catch(e) {
+            log('❌ Error en backtesting PRO: ' + e.message);
+          }
+        }, 50);
+      },
+
+      _renderBacktestProUI(result) {
+        // Cambiar a pestaña backtest
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+        const tabBtn = document.querySelector('[data-tab="backtest"]');
+        const tabContent = document.getElementById('tab-backtest');
+        if (tabBtn) tabBtn.classList.add('active');
+        if (tabContent) tabContent.classList.add('active');
+
+        // Append PRO section to backtest tab if not exists
+        let proSection = document.getElementById('backtestProSection');
+        if (!proSection) {
+          proSection = document.createElement('div');
+          proSection.id = 'backtestProSection';
+          proSection.style.marginTop = '20px';
+          if (tabContent) tabContent.appendChild(proSection);
+        }
+
+        const semMape = v => v < 0.03 ? '#34d399' : v < 0.07 ? '#fbbf24' : '#f87171';
+        const fPct  = v => (v * 100).toFixed(2) + '%';
+        const fNum  = v => v == null || !Number.isFinite(v) ? '—' : v.toFixed(2);
+        const skillLabel = s => s == null ? '—' : s > 0.15 ? `<span style="color:#34d399">+${(s*100).toFixed(1)}%</span>` :
+          s > 0 ? `<span style="color:#fbbf24">+${(s*100).toFixed(1)}%</span>` :
+          `<span style="color:#f87171">${(s*100).toFixed(1)}%</span>`;
+
+        // Horizonte summary table
+        const hRows = result.horizonSummary.map(r => `<tr>
+          <td style="text-align:center">${r.h}</td>
+          <td style="text-align:center">${r.n}</td>
+          <td style="text-align:right;color:${semMape(r.mape_mean)};font-weight:700">${fPct(r.mape_mean)}</td>
+          <td style="text-align:right">${fPct(r.mape_p50)}</td>
+          <td style="text-align:right">${fPct(r.mape_p90)}</td>
+          <td style="text-align:right">${fNum(r.rmse)}</td>
+          <td style="text-align:right">${r.naive_mape != null ? fPct(r.naive_mape) : '—'}</td>
+          <td style="text-align:right">${skillLabel(r.skill_score)}</td>
+        </tr>`).join('');
+
+        // Hourly error profile mini table
+        const hrRows = result.hourProfile.filter(r => Number.isFinite(r.mape_mean)).map(r =>
+          `<tr><td>${String(r.hora).padStart(2,'0')}:00</td>
+           <td style="color:${semMape(r.mape_mean)};font-weight:600">${fPct(r.mape_mean)}</td>
+           <td>${r.n}</td></tr>`
+        ).join('');
+
+        // Day type
+        const dtRows = result.dayTypeProfile.map(r =>
+          `<tr><td>${r.dayType}</td><td style="color:${semMape(r.mape_mean)};font-weight:600">${fPct(r.mape_mean)}</td><td>${r.n}</td></tr>`
+        ).join('');
+
+        proSection.innerHTML = `
+          <div style="font-weight:700;font-size:14px;margin-bottom:10px;border-bottom:1px solid var(--line);padding-bottom:8px;">
+            📊 Backtesting PRO — Walk-forward horario
+          </div>
+          <div style="display:grid;grid-template-columns:1fr auto;gap:16px;align-items:start;">
+            <div>
+              <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Resumen por horizonte (meses)</div>
+              <div class="table-wrap"><table>
+                <thead><tr><th>Horizonte</th><th>N</th><th>MAPE medio</th><th>MAPE P50</th><th>MAPE P90</th><th>RMSE</th><th>Naïve MAPE</th><th>Skill Score</th></tr></thead>
+                <tbody>${hRows}</tbody>
+              </table></div>
+            </div>
+            <div style="min-width:200px;">
+              <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Error por tipo de día</div>
+              <table><thead><tr><th>Tipo</th><th>MAPE</th><th>N</th></tr></thead><tbody>${dtRows}</tbody></table>
+            </div>
+          </div>
+          <div style="margin-top:14px;">
+            <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Perfil diurno del error (MAPE por hora del día)</div>
+            <canvas id="hourlyErrorCanvas" style="width:100%;max-height:180px;border-radius:8px;"></canvas>
+          </div>
+          <div style="margin-top:10px;">
+            <div style="font-size:12px;color:var(--muted);margin-bottom:4px;">MAPE por hora</div>
+            <div class="table-wrap" style="max-height:160px;overflow-y:auto;">
+              <table><thead><tr><th>Hora</th><th>MAPE</th><th>N obs</th></tr></thead><tbody>${hrRows}</tbody></table>
+            </div>
+          </div>
+          <div style="margin-top:10px;text-align:right;">
+            <button class="btn secondary" onclick="app._exportBacktestProCsv()">⬇ Exportar CSV PRO</button>
+          </div>`;
+
+        // Draw hourly error canvas
+        requestAnimationFrame(() => {
+          const canvas = document.getElementById('hourlyErrorCanvas');
+          if (!canvas) return;
+          const dpr = window.devicePixelRatio || 1;
+          const W = canvas.offsetWidth || 600, H = 160;
+          canvas.width  = W * dpr; canvas.height = H * dpr;
+          canvas.style.height = H + 'px';
+          const ctx = canvas.getContext('2d');
+          ctx.scale(dpr, dpr);
+
+          const hp = result.hourProfile.filter(r => Number.isFinite(r.mape_mean));
+          if (!hp.length) return;
+          const maxV = Math.max(...hp.map(r => r.mape_mean), 0.01);
+          const pad = { l:40, r:10, t:10, b:30 };
+          const cW = W - pad.l - pad.r, cH = H - pad.t - pad.b;
+          const barW = cW / 24;
+
+          // Background
+          ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--panel') || '#131929';
+          ctx.fillRect(0, 0, W, H);
+
+          // Grid
+          ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+          ctx.lineWidth = 1;
+          [0.05, 0.1, 0.15].forEach(pct => {
+            const y = pad.t + cH - (pct / maxV) * cH;
+            ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + cW, y); ctx.stroke();
+            ctx.fillStyle = '#6c757d'; ctx.font = '9px monospace';
+            ctx.textAlign = 'right';
+            ctx.fillText((pct*100).toFixed(0)+'%', pad.l - 4, y + 3);
+          });
+
+          // Bars
+          hp.forEach(r => {
+            const x = pad.l + r.hora * barW;
+            const bH = (r.mape_mean / maxV) * cH;
+            const y  = pad.t + cH - bH;
+            const col = r.mape_mean < 0.03 ? '#34d399' : r.mape_mean < 0.07 ? '#fbbf24' : '#f87171';
+            ctx.fillStyle = col + 'cc';
+            ctx.fillRect(x + 1, y, barW - 2, bH);
+          });
+
+          // X labels
+          ctx.fillStyle = '#adb5bd'; ctx.font = '9px monospace'; ctx.textAlign = 'center';
+          [0,3,6,9,12,15,18,21].forEach(h => {
+            ctx.fillText(String(h).padStart(2,'0'), pad.l + h * barW + barW/2, H - 8);
+          });
+        });
+      },
+
+      _exportBacktestProCsv() {
+        const r = this._lastBacktestProResult;
+        if (!r) return;
+        const header = 'Horizonte,N,MAPE_mean,MAPE_P50,MAPE_P90,RMSE,Naive_MAPE,Skill_Score\n';
+        const rows = r.horizonSummary.map(h =>
+          [h.h, h.n, (h.mape_mean*100).toFixed(4), (h.mape_p50*100).toFixed(4),
+           (h.mape_p90*100).toFixed(4), h.rmse?.toFixed(2),
+           h.naive_mape != null ? (h.naive_mape*100).toFixed(4) : '',
+           h.skill_score != null ? (h.skill_score*100).toFixed(2) : ''].join(',')
+        ).join('\n');
+        const blob = new Blob([header+rows], {type:'text/csv'});
+        const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+        a.download = 'backtest_pro_horizonte.csv'; a.click();
+      },
+
       // ── v27: Restaurar config desde localStorage ──────────────────────────
       _restoreConfigFromLocalStorage() {
         try {
-          const raw = localStorage.getItem('app_clonar_config_v27');
+          const raw = localStorage.getItem('app_clonar_config_v28') || localStorage.getItem('app_clonar_config_v27');
           if (!raw) return;
           const obj = JSON.parse(raw);
           if (!obj || !obj.configuracion) return;
@@ -9174,6 +9468,7 @@ updateLoadedFilesStatus() {
           document.getElementById('tab-audit')?.classList.add('active');
         });
         document.getElementById('btnExportAuditCsv')?.addEventListener('click', () => this.exportAuditCsv());
+        document.getElementById('backtestProBtn')?.addEventListener('click', () => this.runBacktestProApp());
         document.getElementById('btnRunRecon')?.addEventListener('click', () => this.verifyReconciliation());
         document.getElementById('incidenceFilterSev')?.addEventListener('change', () => {
           if (this._auditReport) this._renderIncidenceTable(this._auditReport.incidents);
